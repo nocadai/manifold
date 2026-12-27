@@ -1,0 +1,160 @@
+name: upstream-watch
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    name: Upstream release & patch watch
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream, dry-run PinchedStartPreservesPosition, and update tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin upstream nocadai-main --tags
+          git fetch https://github.com/elalish/manifold.git master --tags
+
+          PINNED_UPSTREAM_SHA=$(git rev-parse origin/upstream)
+          UPSTREAM_MASTER_SHA=$(git rev-parse FETCH_HEAD)
+          COMMITS_AHEAD=$(git rev-list --count "${PINNED_UPSTREAM_SHA}..${UPSTREAM_MASTER_SHA}")
+
+          DRYRUN_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/upstream-dryrun-XXXXXX")
+          cleanup() {
+            git worktree remove --force "$DRYRUN_DIR/src" 2>/dev/null || true
+            rm -rf "$DRYRUN_DIR"
+          }
+          trap cleanup EXIT
+
+          git worktree add --detach "$DRYRUN_DIR/src" "$UPSTREAM_MASTER_SHA"
+
+          if git diff origin/upstream..origin/nocadai-main -- test/ | git -C "$DRYRUN_DIR/src" apply; then
+            cmake -S "$DRYRUN_DIR/src" -B "$DRYRUN_DIR/build" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DMANIFOLD_TEST=ON \
+              -DMANIFOLD_CBIND=OFF \
+              -DMANIFOLD_PAR=OFF
+            cmake --build "$DRYRUN_DIR/build" --target manifold_test -j"$(nproc)"
+            if "$DRYRUN_DIR/build/test/manifold_test" --gtest_filter='*PinchedStartPreservesPosition*'; then
+              DRYRUN_STATUS="PASS — upstream fixed DedupeEdge; Patch 1 can be evaluated for removal"
+            else
+              DRYRUN_STATUS="FAIL (expected) — DedupeEdge pinched startVert bug still present; Patch 1 still required"
+            fi
+          else
+            DRYRUN_STATUS="APPLY_FAILED — test patch conflicted against upstream master; manual check required"
+          fi
+
+          export PINNED_UPSTREAM_SHA UPSTREAM_MASTER_SHA COMMITS_AHEAD DRYRUN_STATUS
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pinned_sha = os.environ["PINNED_UPSTREAM_SHA"]
+          upstream_sha = os.environ["UPSTREAM_MASTER_SHA"]
+          commits_ahead = os.environ["COMMITS_AHEAD"]
+          dryrun_status = os.environ["DRYRUN_STATUS"]
+
+          def run(cmd):
+              res = subprocess.run(cmd, text=True, capture_output=True)
+              if res.returncode != 0:
+                  raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{res.stderr}")
+              return res.stdout
+
+          def parse_semver(tag):
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if not m:
+                  return None
+              return tuple(int(g) for g in m.groups())
+
+          # Collect release tags > v4.0.0 from git tags and GitHub releases API
+          tags_raw = run(["git", "tag", "--list", "v*"]).splitlines()
+          baseline = (4, 0, 0)
+          newer_tags = []
+          for t in tags_raw:
+              v = parse_semver(t)
+              if v is not None and v > baseline:
+                  newer_tags.append((v, t))
+          newer_tags.sort(reverse=True)
+          newer_tag_str = ", ".join(f"`{t}`" for _, t in newer_tags) if newer_tags else "none (`v4.0.0` is still latest)"
+
+          releases = json.loads(run(["gh", "api", "repos/elalish/manifold/releases?per_page=10"]))
+          latest_release = releases[0]["tag_name"] if releases else "unknown"
+
+          def pr_status(num):
+              pr = json.loads(run(["gh", "api", f"repos/elalish/manifold/pulls/{num}"]))
+              state = "merged" if pr.get("merged") else pr.get("state", "unknown")
+              title = pr.get("title", "")
+              url = pr.get("html_url", f"https://github.com/elalish/manifold/pull/{num}")
+              extra = f" (merged {pr['merged_at'][:10]})" if pr.get("merged_at") else ""
+              return f"- [#{num}]({url}) — `{state}`{extra}: {title}"
+
+          pr_lines = "\n".join([pr_status(1727), pr_status(2308)])
+
+          title = "[upstream-watch] elalish/manifold release & patch status"
+          label = "upstream-watch"
+
+          # Ensure label exists
+          subprocess.run(
+              ["gh", "label", "create", label, "--repo", repo,
+               "--description", "Automated upstream manifold release & patch watch",
+               "--color", "0E8A16"],
+              text=True, capture_output=True
+          )
+
+          body = (
+              "Automated status from `.github/workflows/upstream-watch.yml` tracking `elalish/manifold`.\n\n"
+              "### Branch & Release Status\n"
+              f"- Pinned fork `upstream` SHA: `{pinned_sha}`\n"
+              f"- Upstream `elalish/manifold` `master` SHA: `{upstream_sha}` (`{commits_ahead}` commits ahead of pinned `upstream`)\n"
+              f"- Latest published GitHub release: `{latest_release}`\n"
+              f"- Tags newer than `v4.0.0`: {newer_tag_str}\n\n"
+              "### Carried Patch Dry-Run (`PinchedStartPreservesPosition` on pristine `FETCH_HEAD`)\n"
+              f"- Result: **{dryrun_status}**\n\n"
+              "### Tracked Upstream PRs\n"
+              f"{pr_lines}\n"
+          )
+
+          existing = json.loads(run([
+              "gh", "issue", "list", "--repo", repo, "--state", "open",
+              "--label", label, "--limit", "50", "--json", "number,title,body,url"
+          ]))
+          match = next((i for i in existing if i["title"] == title), None)
+
+          if match is None:
+              out = run([
+                  "gh", "issue", "create", "--repo", repo,
+                  "--title", title, "--label", label, "--body", body
+              ]).strip()
+              print(f"Created tracking issue: {out}")
+          elif match["body"].strip() != body.strip():
+              num = str(match["number"])
+              run(["gh", "issue", "edit", num, "--repo", repo, "--body", body])
+              run([
+                  "gh", "issue", "comment", num, "--repo", repo,
+                  "--body", (
+                      f"Upstream state changed:\n"
+                      f"- `master`: `{upstream_sha}` (`{commits_ahead}` commits ahead of pinned `upstream`)\n"
+                      f"- Latest release: `{latest_release}` | Tags > `v4.0.0`: {newer_tag_str}\n"
+                      f"- `PinchedStartPreservesPosition` dry-run: **{dryrun_status}**"
+                  )
+              ])
+              print(f"Updated tracking issue #{num}: {match['url']}")
+          else:
+              print(f"No upstream state change; issue #{match['number']} unchanged ({match['url']}).")
+          PY

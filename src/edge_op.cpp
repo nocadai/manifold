@@ -759,8 +759,9 @@ void Manifold::Impl::DedupeEdge(const int edge) {
 
   if (current == pair) {
     // Split the pinched vert the previous split created.
+    // nocadai carried patch (ffc-3nps7): copy startVert position, not endVert.
     const int newVert = vertPos_.size();
-    vertPos_.push_back(vertPos_[endVert]);
+    vertPos_.push_back(vertPos_[startVert]);
 
     ForVert(NextHalfedge(current), [this, newVert](int e) {
       halfedge_.SetStart(e, newVert);

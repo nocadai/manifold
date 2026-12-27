@@ -1,0 +1,64 @@
+name: nocadai-fork-ci
+
+on:
+  push:
+    branches: [nocadai-main]
+  pull_request:
+    branches: [nocadai-main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/nocadai-main' }}
+
+jobs:
+  cpp_and_rust:
+    name: C++ & Rust (serial + parallel)
+    runs-on: [self-hosted, linux, rust-fast]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        working-directory: bindings/rust
+        run: rustup toolchain install
+
+      - name: C++ Build & Test
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMANIFOLD_TEST=ON \
+            -DMANIFOLD_CBIND=ON \
+            -DMANIFOLD_PAR=OFF
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure -j"$(nproc)"
+          ./build/test/manifold_test --gtest_filter='*PinchedStartPreservesPosition*'
+
+      - name: Patch 1 Mutation Self-Check
+        run: |
+          trap 'git checkout -- src/edge_op.cpp' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("src/edge_op.cpp")
+          src = p.read_text()
+          old = "    // nocadai carried patch (ffc-3nps7): copy startVert position, not endVert.\n    const int newVert = vertPos_.size();\n    vertPos_.push_back(vertPos_[startVert]);"
+          new = "    const int newVert = vertPos_.size();\n    vertPos_.push_back(vertPos_[endVert]);"
+          assert old in src, "expected Patch 1 snippet not found"
+          p.write_text(src.replace(old, new, 1))
+          PY
+          cmake --build build --target manifold_test -j"$(nproc)"
+          if ./build/test/manifold_test --gtest_filter='*PinchedStartPreservesPosition*'; then
+            echo "::error::PinchedStartPreservesPosition unexpectedly passed after reverting Patch 1"
+            exit 1
+          fi
+          echo "Verified: reverting Patch 1 fails PinchedStartPreservesPosition as expected."
+          git checkout -- src/edge_op.cpp
+          rm -rf build
+
+      - name: Rust Serial & Parallel Tests
+        working-directory: bindings/rust
+        run: |
+          cargo test --locked -p manifold3d-sys --no-default-features
+          cargo test --locked -p manifold3d --no-default-features
+          cargo test --locked -p manifold3d-sys --features parallel
+          cargo test --locked -p manifold3d --features parallel
